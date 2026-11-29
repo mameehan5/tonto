@@ -1,37 +1,48 @@
 """Expert iteration, apprentice step: train the network to copy SearchBot's moves.
 
-Usage: python training/train_apprentice.py data/exit1 --init models/bc_2p8c/bc.zip --out models/exit1/apprentice.zip
+Usage: python training/train_apprentice.py data/exit48 --init models/bc_2p8c/bc.zip --out models/exit48/apprentice.zip
+After each epoch: saves a checkpoint, plays it against greedy, and appends the win rate to <out>_eval.csv.
 """
 import argparse
+import csv
+import os
 import sys
+import time
 import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 warnings.simplefilter("ignore")
 
 import numpy as np
+import torch
 from sb3_contrib.ppo_mask import MaskablePPO
 
-from env.selfplay import SelfPlayEnv, save_config, load_config
-from training.imitate import fit, collect
+from env.selfplay import SelfPlayEnv, save_config
+from training.imitate import fit
 from training.obs_greedy import greedy_from_obs
 
 
-def improve_labels(X, M, A, Q, N, delta):
-    """Greedy's move unless the search rates its own choice better by more than `delta`."""
-    labels = A.copy()
-    for i in range(len(X)):
-        g = greedy_from_obs(X[i], M[i], N)
-        if Q[i, A[i]] - Q[i, g] <= delta:
-            labels[i] = g
-    return labels
+def _load_shard(args):
+    f, delta, N = args
+    d = np.load(f)
+    x, m, a, q = d["obs"], d["masks"], d["actions"], d["q"]
+    if delta is not None:  # greedy's move unless the search's move is clearly better
+        g = np.array([greedy_from_obs(x[i], m[i], N) for i in range(len(x))])
+        keep = q[np.arange(len(a)), a] - q[np.arange(len(a)), g] > delta
+        a = np.where(keep, a, g)
+    # One-hot columns as uint8 (4x less memory); the last 4 columns are scalars
+    return x[:, :-4].astype(np.uint8), x[:, -4:], m, a, d["value"]
 
 
-def load(dirs):
-    shards = [np.load(f) for d in dirs for f in sorted(Path(d).glob("shard_*.npz"))]
-    cat = lambda k: np.concatenate([s[k] for s in shards])
-    return cat("obs"), cat("masks"), cat("actions"), cat("value"), cat("q"), len(shards)
+def load(dirs, delta=None, N=8, workers=2, max_shards=None):
+    from multiprocessing import Pool
+    files = [(f, delta, N) for d in dirs for f in sorted(Path(d).glob("shard_*.npz"))][:max_shards]
+    with Pool(workers) as pool:
+        parts = pool.map(_load_shard, files, chunksize=8)
+    Xb, Xc, M, A, V = (np.concatenate(z) for z in zip(*parts))
+    return (Xb, Xc), M, A, V, len(files)
 
 
 def main():
@@ -44,35 +55,47 @@ def main():
     ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--delta", type=float, default=None,
                     help="label = greedy's move unless search's move is better by > DELTA (denoises targets)")
-    ap.add_argument("--greedy-games", type=int, default=0, help="mix in greedy self-play decisions from this many games")
-    ap.add_argument("--soft", type=float, default=0, help="soft targets softmax(q/SOFT) instead of argmax")
-    ap.add_argument("--out", default="models/exit1/apprentice.zip")
+    ap.add_argument("--net", default="256,256", help="hidden layer sizes for a fresh network")
+    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    ap.add_argument("--eval-games", type=int, default=1000, help="games vs greedy after each epoch (0 = skip)")
+    ap.add_argument("--max-shards", type=int, help="use only the first N shards (quick tests)")
+    ap.add_argument("--out", default="models/exit48/apprentice.zip")
     a = ap.parse_args()
+    torch.set_num_threads(a.workers)
+    t0 = time.time()
 
-    X, M, A, V, Q, n = load(a.data)
-    print(f"{len(X):,} decisions from {n} shards", flush=True)
-    if a.delta is not None:
-        A2 = improve_labels(X, M, A, Q, a.cards, a.delta)
-        print(f"delta={a.delta}: search move kept for {np.mean(A2 == A):.1%} of decisions "
-              f"(greedy agrees with search on {np.mean([greedy_from_obs(X[i], M[i], a.cards) == A[i] for i in range(0, len(X), 10)]):.1%})", flush=True)
-        A = A2
-    if a.greedy_games:
-        from multiprocessing import Pool
-        with Pool() as pool:
-            parts = pool.map(collect, [(500_000 + i * 1000, 1000, a.players, a.cards, 0.0, 1.0, 0.05)
-                                       for i in range(a.greedy_games // 1000)])
-        Xg, Mg, Ag, Vg = (np.concatenate(z) for z in zip(*parts))
-        print(f"+ {len(Xg):,} greedy decisions", flush=True)
-        X, M, A, V = np.concatenate([X, Xg]), np.concatenate([M, Mg]), np.concatenate([A, Ag]), np.concatenate([V, Vg])
+    X, M, A, V, n = load(a.data, a.delta, a.cards, a.workers, a.max_shards)
+    print(f"{len(A):,} decisions from {n} shards (labels: {'search' if a.delta is None else f'delta={a.delta}'})", flush=True)
     env = SelfPlayEnv(a.players, a.cards)
     if a.init:
         model = MaskablePPO.load(a.init, env=env, device="cpu")
     else:
-        model = MaskablePPO("MlpPolicy", env, policy_kwargs={"net_arch": [256, 256]}, device="cpu", verbose=0)
-    fit(model, X, M, A, V, a.epochs, lr=a.lr, Q=Q if a.soft else None, tau=a.soft or 0.1)
+        model = MaskablePPO("MlpPolicy", env, policy_kwargs={"net_arch": [int(h) for h in a.net.split(",")]},
+                            device="cpu", verbose=0)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    model.save(a.out)
-    save_config(a.out, {**env.config(), "greedy_jokers": True})  # joker calls aren't in search data
+
+    def save(ep):  # checkpoint every epoch so progress survives interruptions
+        path = Path(a.out).with_name(Path(a.out).stem + f"_ep{ep}.zip")
+        for p in (path, Path(a.out)):
+            model.save(p)
+            save_config(p, {**env.config(), "greedy_jokers": True})  # joker calls aren't in search data
+        if a.eval_games:
+            from eval_bots import evaluate_parallel
+            wins, scores = evaluate_parallel([f"ppo:{path}", "greedy"], a.eval_games, cards=a.cards,
+                                             seed0=10_000, workers=a.workers)
+            wr = wins[0] / a.eval_games
+            ci = 1.96 * np.sqrt(wr * (1 - wr) / a.eval_games)
+            print(f"  epoch {ep}: win vs greedy {wr:.1%} ± {ci:.1%}  ({(time.time() - t0) / 60:.0f} min elapsed)", flush=True)
+            log = Path(a.out).with_name(Path(a.out).stem + "_eval.csv")
+            new = not log.exists()
+            with open(log, "a", newline="") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["epoch", "win_vs_greedy", "ci95", "mean_score", "greedy_mean_score", "minutes"])
+                w.writerow([ep, round(wr, 4), round(ci, 4), round(np.mean(scores[0]), 2), round(np.mean(scores[1]), 2),
+                            round((time.time() - t0) / 60, 1)])
+
+    fit(model, X, M, A, V, a.epochs, lr=a.lr, save_each=save)
     print("saved", a.out)
 
 

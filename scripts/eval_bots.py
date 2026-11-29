@@ -44,9 +44,9 @@ def _worker(args):
 
 def evaluate_parallel(specs, games, decks=1, rounds=1, cards=4, seed0=0, workers=2):
     """Same as evaluate() split across processes (bots must be given as spec strings)."""
-    from multiprocessing import Pool
+    import multiprocessing as mp
     chunk = -(-games // workers)
-    with Pool(workers) as pool:
+    with mp.get_context("spawn").Pool(workers) as pool:  # spawn: forking after torch starts can deadlock
         parts = pool.map(_worker, [(specs, min(chunk, games - i * chunk), decks, rounds, cards, seed0 + 7919 * i)
                                    for i in range(workers)])
     wins = sum(p[0] for p in parts)

@@ -121,3 +121,10 @@ Search speed: ~230–340 ms/move median (2p/8, 4p/6, 4p/8), max ~1–2 s → fin
 - Search is the first bot that clearly beats greedy, with no neural network.
 - Distilling it into the network failed at this data scale: ~40k searched moves (2 CPUs, ~1 h). Search choices are noisy (greedy agrees with search on 58%), and the network can't separate real improvements from noise.
 - Next: generate 300k+ searched moves on a many-core machine (same script, `--workers`), more samples per move (48+) for cleaner labels, then retrain; or use search directly as the app's computer player.
+
+## 2026-11-29 — Apprentice training on the 80k-game dataset (branch `apprentice-training`)
+
+- Data: `data/exit48` from the desktop — 80,000 search self-play games (48 samples/move), 2.8M decisions, 164 MB. Greedy agrees with search on 60% of moves.
+- `train_apprentice.py`: loads one-hot obs as uint8 (5.8 GB → 1.6 GB), uses all cores, checkpoints every epoch, and plays each checkpoint vs greedy (`<out>_eval.csv`).
+- Fixed: parallel eval deadlocked when forked after torch started (now uses spawn).
+- Small-slice test (35k decisions): ~37% vs greedy, same as before; full-data runs pending on the desktop.

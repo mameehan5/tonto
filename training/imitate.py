@@ -47,7 +47,7 @@ def collect(args):
     return np.array(X), np.array(M), np.array(A), np.array(V, dtype=np.float32)
 
 
-def fit(model, X, M, A, V, epochs, lr=1e-3, value_coef=0.5, Q=None, tau=0.1):
+def fit(model, X, M, A, V, epochs, lr=1e-3, value_coef=0.5, Q=None, tau=0.1, save_each=None):
     """Supervised training of the policy and value head (MSE on V).
     Policy target: the chosen action A, or if Q (per-action search values, NaN = not a candidate) is
     given, the soft target softmax(Q / tau), which is less noisy than the argmax."""
@@ -57,18 +57,27 @@ def fit(model, X, M, A, V, epochs, lr=1e-3, value_coef=0.5, Q=None, tau=0.1):
         P = (P / P.sum(1, keepdims=True)).astype(np.float32)
     pol = model.policy
     opt = torch.optim.Adam(pol.parameters(), lr=lr)
-    n_val = len(X) // 10
-    perm = np.random.default_rng(0).permutation(len(X))
+    n_val = (len(X[0]) if isinstance(X, tuple) else len(X)) // 10
+    perm = np.random.default_rng(0).permutation(len(X[0]) if isinstance(X, tuple) else len(X))
     val, tr = perm[:n_val], perm[n_val:]
     T = lambda z, idx: torch.as_tensor(z[idx])
+    if isinstance(X, tuple):  # compact obs: (uint8 one-hot columns, float32 scalar columns)
+        Xb, Xc = X
+        TX = lambda idx: torch.cat([torch.as_tensor(Xb[idx]).float(), torch.as_tensor(Xc[idx])], 1)
+        n = len(Xb)
+    else:
+        TX = lambda idx: T(X, idx)
+        n = len(X)
+    val = val[:50_000]  # cap held-out set for speed/memory
     for ep in range(epochs):
         pol.train()
         np.random.shuffle(tr)
         for b in range(0, len(tr), 1024):
             idx = tr[b:b + 1024]
-            values, logp, _ = pol.evaluate_actions(T(X, idx), T(A, idx), action_masks=T(M, idx))
+            obs = TX(idx)
+            values, logp, _ = pol.evaluate_actions(obs, T(A, idx), action_masks=T(M, idx))
             if Q is not None:
-                logits = pol.get_distribution(T(X, idx), action_masks=M[idx]).distribution.logits
+                logits = pol.get_distribution(obs, action_masks=M[idx]).distribution.logits
                 logp = (T(P, idx) * logits).sum(1)  # logits are log-probs (normalized); masked ones ~ -1e8 x 0
             loss = -logp.mean() + value_coef * torch.mean((values.flatten() - T(V, idx)) ** 2)
             opt.zero_grad()
@@ -76,10 +85,13 @@ def fit(model, X, M, A, V, epochs, lr=1e-3, value_coef=0.5, Q=None, tau=0.1):
             opt.step()
         pol.eval()
         with torch.no_grad():
-            dist = pol.get_distribution(T(X, val), action_masks=M[val])
+            obs = TX(val)
+            dist = pol.get_distribution(obs, action_masks=M[val])
             acc = (dist.distribution.probs.argmax(1).numpy() == A[val]).mean()
-            vloss = torch.mean((pol.predict_values(T(X, val)).flatten() - T(V, val)) ** 2).item()
+            vloss = torch.mean((pol.predict_values(obs).flatten() - T(V, val)) ** 2).item()
         print(f"epoch {ep + 1:2d}: held-out accuracy {acc:.1%}  value MSE {vloss:.3f}", flush=True)
+        if save_each:
+            save_each(ep + 1)
 
 
 def main():
